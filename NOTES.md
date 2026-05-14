@@ -8,13 +8,13 @@ to add `From<std::io::Error> for SystemdClientError` (justified below).
 
 ### Imports (dbus.rs top of file)
 - Removed: `nix::errno::Errno`, `nix::sys::socket`, `std::io::{IoSlice, IoSliceMut}`, `std::os::fd::AsRawFd`.
-- Added: `std::cell::RefCell`, `std::io::{Read, Write}`, `std::os::unix::net::UnixStream`.
+- Added: `std::io::{Read, Write}`, `std::os::unix::net::UnixStream`.
 - Net effect: dbus.rs no longer depends on `nix` for socket I/O. (Tests still use `nix::unistd::getuid` — unchanged.)
 
 ### Struct field
 - Was: `socket: i32` (a `RawFd`), with the actual `OwnedFd` parked in `ManuallyDrop` inside `new()` and dropped when `new()` returned, leaking the fd.
-- Now: `socket: RefCell<UnixStream>`. `UnixStream`'s `Drop` closes the fd. No `ManuallyDrop`, no `impl Drop for DbusConnection` needed.
-- Why `RefCell`: the existing API surface (`send_message`, `receive_complete_response`, `is_system`, `Proxy::new`) takes `&self`. `Read::read` / `Write::write_all` require `&mut self` on the stream. Interior mutability preserves the public surface with zero ripple to `SystemdClient` trait methods or `Proxy` lifetimes. The struct's own doc comment ("meant for a single-threaded use") matches `RefCell`'s contract exactly.
+- Now: `socket: UnixStream`. `UnixStream`'s `Drop` closes the fd. No `ManuallyDrop`, no `impl Drop for DbusConnection` needed.
+- Why plain `UnixStream` (and not `RefCell<UnixStream>`, not `&mut self` everywhere): std implements `Read` and `Write` on both `Self` and `&Self` for `UnixStream`. So a method taking `&self` can write via `(&self.socket).write_all(...)` or `let mut sock: &UnixStream = &self.socket; sock.write_all(...)`. The kernel mediates concurrent fd access; from Rust's perspective the stream is shared via `&` and the syscalls just go through. This is the textbook stdlib pattern for "one connection, multiple methods, some `&self`" — same shape `TcpStream` uses. Zero interior-mutability overhead, zero possibility of `BorrowMutError` panic, no ripple to `SystemdClient` trait or `Proxy` lifetimes.
 
 ### `DbusConnection::new`
 - Was: `nix::sys::socket::socket(AF_UNIX, SOCK_STREAM, ...)` → `ManuallyDrop` wrap → `nix::sys::socket::connect`.
@@ -23,22 +23,21 @@ to add `From<std::io::Error> for SystemdClientError` (justified below).
 
 ### `authenticate`
 - Was three `socket::send(self.socket, ...)` calls and one `socket::recv(self.socket, &mut buf, ...)`.
-- Now: three `sock.write_all(...)` and one `sock.read(&mut buf)`, where `sock = self.socket.borrow_mut()`. The three pre-OK writes plus the read are grouped in a single `borrow_mut` scope to minimize churn. The post-OK `BEGIN\r\n` write is its own scoped `borrow_mut().write_all(...)` because the `send_message` call that follows it needs to re-borrow the cell.
+- Now: three `sock.write_all(...)` and one `sock.read(&mut buf)`, where `sock: &UnixStream = &self.socket`. The post-OK `BEGIN\r\n` write uses the same pattern via `(&self.socket).write_all(b"BEGIN\r\n")`. No scoping gymnastics needed — `&UnixStream` Read/Write impls let multiple methods access the stream through shared references without contention.
 - `socket::send` → `write_all`: `write_all` loops on partial writes and is strictly safer (the old `send` for these tiny payloads would never partial-write in practice, but `write_all` is the correct primitive). No behavior change for these short messages.
 - `socket::recv(..., &mut buf, MsgFlags::empty())` → `sock.read(&mut buf)`: same single-call read into the 64-byte stack buffer, same partial-read tolerance (the trailing-zero filter and `starts_with("OK")` check don't care about partial reads). I deliberately used `read` (not `read_exact`) here to preserve "one syscall, accept whatever came back" semantics.
 
 ### `receive_complete_response`
 - Was: a loop calling `socket::recvmsg::<()>(self.socket, &mut reply_buffer, None, MsgFlags::empty())` with `Err(Errno::EAGAIN) => continue` and termination when `bytes < REPLY_BUF_SIZE`.
-- Now: a loop calling `sock.read(&mut reply)` with termination when `bytes < REPLY_BUF_SIZE`. `borrow_mut()` is hoisted out of the loop and held for the whole call.
+- Now: a loop calling `sock.read(&mut reply)` with termination when `bytes < REPLY_BUF_SIZE`, where `sock: &UnixStream = &self.socket`.
 - The `EAGAIN => continue` branch is **gone**. Justification: the socket is constructed with `SockFlag::empty()` (no `SOCK_NONBLOCK`), is never switched to non-blocking after construction, and `UnixStream` likewise defaults to blocking. A blocking `read()` does not return `WouldBlock`. The arm was already dead in the old code.
 - Default-(a) per the task spec: removed rather than translated to `ErrorKind::WouldBlock`. If a future contributor toggles the socket to non-blocking they will need to revisit this anyway; preserving a dead branch under a different name would just be cargo-culted noise.
 - `recvmsg::<()>` ancillary-data note: the old call used `recvmsg` with the unit type for the cmsg generic, i.e. no control-message slot. `UnixStream::read` likewise cannot receive ancillary data (SCM_RIGHTS / fd passing). I verified this is safe by grepping the crate: there is no `AGREE_UNIX_FD` send anywhere, no `HeaderKind::UnixFds`, and no `Header::Fd` deserialization. The only mention of `AGREE_UNIX_FD` in the tree is a comment in `authenticate` explicitly saying youki does not negotiate fd passing.
 
 ### `send_message`
 - Was: `socket::sendmsg::<()>(self.socket, &[IoSlice::new(&serialized)], &[], MsgFlags::empty(), None)`.
-- Now: `self.socket.borrow_mut().write_all(&serialized)`.
+- Now: `(&self.socket).write_all(&serialized)`.
 - `write_all` loops on partial writes; for SOCK_STREAM this is the correct primitive. The old `sendmsg` accepted no ancillary data (`&[]` cmsg slot, `None` address), so swapping to plain `write_all` is byte-for-byte equivalent on the wire.
-- The `borrow_mut()` is a temporary that's released at the end of the statement, so `receive_complete_response` below can re-borrow. (Comment in source documents this.)
 
 ### Tests
 - Added `test_dbus_connection_no_fd_leak` patterned after the one in `fix-a-minimal-ownedfd`. Warms up 4 connections, snapshots `/proc/self/fd` count, runs 64 more constructions, snapshots again, asserts `after <= baseline + 2` (the +2 slack absorbs any incidental fd churn from libc / dbus library state). Gated by `#[cfg(feature = "systemd")]` and reads `/proc/self/fd`, so it only meaningfully runs on Linux.
@@ -53,7 +52,7 @@ to add `From<std::io::Error> for SystemdClientError` (justified below).
 - **Error-type approach**: added `From<io::Error>` to `SystemdClientError` (touches utils.rs). Reasoning above. Alternative considered and rejected: keep `From<io::Error>` out of utils.rs and `.map_err(|e| DbusError::ConnectionError(e.to_string()).into())` at every callsite. That would have kept the diff to a single file but at the cost of 6 lines of mechanical boilerplate per syscall site. The mirror to `From<nix::Error>` is cleaner and matches existing style.
 - **EAGAIN handling**: removed (option a). Documented in code comment on `receive_complete_response`.
 - **`read` vs `read_exact` in `authenticate`**: chose `read` to preserve "one syscall, take what came back" semantics, matching the old `socket::recv` call exactly. The downstream code filters zero bytes and only checks the `OK`/`ERROR` prefix, so partial reads are fine.
-- **Borrow scoping**: explicit block in `authenticate` around the three pre-OK calls; `borrow_mut()` as a temporary expression in `BEGIN\r\n` and in `send_message`. This is the minimum required to avoid `BorrowMutError` panics when `send_message` calls `receive_complete_response` (both want the cell).
+- **No borrow scoping needed**: with `socket: UnixStream` and the `&UnixStream` Read/Write impls, every method that touches the stream just does `(&self.socket).write_all(...)` or `let mut sock: &UnixStream = &self.socket; sock.read(...)`. No `RefCell`, no `borrow_mut`, no possibility of nested-borrow panics when `send_message` calls `receive_complete_response`.
 
 ## 3. Behavior changes (new vs old)
 
@@ -90,14 +89,12 @@ The one nuance: `io::Error` does not expose `Errno` as a discriminant the way `n
 
 ## 9. MSRV
 
-Nothing new. `std::os::unix::net::UnixStream`, `std::io::Read`/`Write`, `std::cell::RefCell` are all stable since Rust 1.10 / 1.0 era. The crate's `rust-version = "1.85.0"` is comfortably satisfied.
+Nothing new. `std::os::unix::net::UnixStream` and `std::io::Read`/`Write` are stable since Rust 1.0 era; `impl Read for &UnixStream` / `impl Write for &UnixStream` likewise. The crate's `rust-version = "1.85.0"` is comfortably satisfied.
 
 ## Confidence rating
 
-7/10 on this branch landing cleanly:
-- **Proven**: `cargo check --target x86_64-unknown-linux-gnu -p libcgroups --features systemd` clean. `cargo check --tests` clean. `cargo clippy --tests` clean. No `unsafe`. The fix-a sibling branch with the same regression test pattern is proven-clean on a real Linux dbus daemon at 400 iterations / 0 leak.
-- **Residual**: this branch has not been runtime-tested against a real dbus daemon (no Linux host in this session, no Docker daemon). The structural rewrite is a wider change than fix-a (struct field type changed, borrow scoping introduced, dead arm removed). The riskiest thing to verify on a real daemon: that the `receive_complete_response` termination on `read() < REPLY_BUF_SIZE` actually fires the way it used to with `recvmsg`. Stream-socket `read()` is documented to return any number of bytes ≤ requested, so this should be equivalent, but a runtime test on Linux is the buddy check this branch is missing.
+Set elsewhere once runtime verification on a Linux + dbus container completes. Current static state: `cargo check --target x86_64-unknown-linux-gnu -p libcgroups --features systemd` clean, `cargo check --tests` clean, `cargo clippy --tests` clean, no `unsafe`. The fix-a sibling branch with the same regression test pattern is proven-clean on a real Linux dbus daemon at 400 iterations / 0 leak.
 
 ## Headline for Tom
 
-The diff swaps `socket: i32` + `ManuallyDrop` + six `nix::sys::socket` callsites for `socket: RefCell<UnixStream>` + six stdlib I/O calls, deletes a dead `EAGAIN` arm, and adds one `From<io::Error>` impl in utils.rs to keep `?` clean — net result is the same blocking single-threaded behavior with the fd leak gone, zero `unsafe`, zero async hostility, and `SOCK_CLOEXEC` now correctly set as a bonus.
+The diff swaps `socket: i32` + `ManuallyDrop` + six `nix::sys::socket` callsites for `socket: UnixStream` + six stdlib I/O calls (via the `&UnixStream` Read/Write impls — no `RefCell`, no interior mutability), deletes a dead `EAGAIN` arm, and adds one `From<io::Error>` impl in utils.rs to keep `?` clean — net result is the same blocking single-threaded behavior with the fd leak gone, zero `unsafe`, zero async hostility, and `SOCK_CLOEXEC` now correctly set as a bonus.

@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -25,12 +24,11 @@ pub struct DbusConnection {
     system: bool,
     /// Owned unix-domain stream to the dbus daemon. Closed on Drop.
     ///
-    /// Wrapped in `RefCell` so the existing `&self`-based API
-    /// (`send_message`, `receive_complete_response`) can still take the
-    /// `&mut UnixStream` that `Read::read` / `Write::write_all` require.
-    /// The struct is documented as single-threaded use only, so interior
-    /// mutability via `RefCell` matches the existing contract.
-    socket: RefCell<UnixStream>,
+    /// Methods that take `&self` (e.g. `send_message`,
+    /// `receive_complete_response`) read and write through `&UnixStream`,
+    /// which has its own `Read` and `Write` impls in std. No interior
+    /// mutability is needed; the kernel mediates concurrent fd access.
+    socket: UnixStream,
     /// name id assigned by dbus for the connection
     id: Option<String>,
     /// counter for messages
@@ -136,7 +134,7 @@ impl DbusConnection {
     pub fn new(addr: &str, uid: u32, system: bool) -> Result<Self> {
         let socket = UnixStream::connect(addr)?;
         let mut dbus = Self {
-            socket: RefCell::new(socket),
+            socket,
             msg_ctr: AtomicU32::new(0),
             id: None,
             system,
@@ -160,25 +158,22 @@ impl DbusConnection {
     /// Must be called on any connection before doing any other communication
     fn authenticate(&mut self, uid: u32) -> Result<()> {
         let mut buf = [0u8; 64];
+        let mut sock: &UnixStream = &self.socket;
 
-        {
-            let mut sock = self.socket.borrow_mut();
+        // dbus connection always start with a 0 byte sent as first thing
+        sock.write_all(&[0])?;
 
-            // dbus connection always start with a 0 byte sent as first thing
-            sock.write_all(&[0])?;
+        let msg = format!("AUTH EXTERNAL {}\r\n", uid_to_hex_str(uid));
 
-            let msg = format!("AUTH EXTERNAL {}\r\n", uid_to_hex_str(uid));
+        // then we send our auth with uid
+        sock.write_all(msg.as_bytes())?;
 
-            // then we send our auth with uid
-            sock.write_all(msg.as_bytes())?;
-
-            // we get the reply and check if all went well or not.
-            // Mirror the old `socket::recv(... &mut buf ...)` behavior: a
-            // single read into the 64-byte buffer. Partial reads are fine
-            // because the filter below strips the trailing zero bytes and
-            // the OK/ERROR prefix is the only thing checked.
-            let _ = sock.read(&mut buf)?;
-        }
+        // we get the reply and check if all went well or not. Mirror the
+        // old `socket::recv(... &mut buf ...)` behavior: a single read
+        // into the 64-byte buffer. Partial reads are fine because the
+        // filter below strips trailing zero bytes and the OK/ERROR prefix
+        // is the only thing checked.
+        let _ = sock.read(&mut buf)?;
 
         let reply: Vec<u8> = buf.iter().filter(|v| **v != 0).copied().collect();
 
@@ -197,7 +192,7 @@ impl DbusConnection {
         // we must send the BEGIN before starting any actual communication
         // we can also send AGREE_UNIX_FD before this if we need to deal with sending/receiving
         // fds over the connection, but because youki doesn't need it, we can skip that
-        self.socket.borrow_mut().write_all(b"BEGIN\r\n")?;
+        (&self.socket).write_all(b"BEGIN\r\n")?;
 
         // First thing any dbus client must do after authentication
         // is to do a hello method call, in order to get a name allocated
@@ -255,7 +250,7 @@ impl DbusConnection {
     /// here: a blocking `UnixStream::read` does not return `WouldBlock`.
     fn receive_complete_response(&self) -> Result<Vec<u8>> {
         let mut ret = Vec::with_capacity(512);
-        let mut sock = self.socket.borrow_mut();
+        let mut sock: &UnixStream = &self.socket;
         loop {
             let mut reply: [u8; REPLY_BUF_SIZE] = [0_u8; REPLY_BUF_SIZE];
 
@@ -293,9 +288,7 @@ impl DbusConnection {
         let message = Message::new(mtype, self.get_msg_id(), headers, body);
         let serialized = message.serialize();
 
-        // Scope the mutable borrow so `receive_complete_response` below
-        // can re-borrow the same `RefCell<UnixStream>`.
-        self.socket.borrow_mut().write_all(&serialized)?;
+        (&self.socket).write_all(&serialized)?;
 
         let mut ret = Vec::new();
 
