@@ -1,11 +1,9 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::{IoSlice, IoSliceMut};
-use std::os::fd::AsRawFd;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
-
-use nix::errno::Errno;
-use nix::sys::socket;
 
 use super::client::SystemdClient;
 use super::message::*;
@@ -25,8 +23,14 @@ pub struct DbusConnection {
     /// Is the socket system level or session specific
     #[allow(dead_code)]
     system: bool,
-    /// socket fd
-    socket: i32,
+    /// Owned unix-domain stream to the dbus daemon. Closed on Drop.
+    ///
+    /// Wrapped in `RefCell` so the existing `&self`-based API
+    /// (`send_message`, `receive_complete_response`) can still take the
+    /// `&mut UnixStream` that `Read::read` / `Write::write_all` require.
+    /// The struct is documented as single-threaded use only, so interior
+    /// mutability via `RefCell` matches the existing contract.
+    socket: RefCell<UnixStream>,
     /// name id assigned by dbus for the connection
     id: Option<String>,
     /// counter for messages
@@ -130,18 +134,9 @@ impl DbusConnection {
     /// Open a new dbus connection to given address
     /// authenticating as user with given uid
     pub fn new(addr: &str, uid: u32, system: bool) -> Result<Self> {
-        // Use ManuallyDrop to keep the socket open.
-        let socket = std::mem::ManuallyDrop::new(socket::socket(
-            socket::AddressFamily::Unix,
-            socket::SockType::Stream,
-            socket::SockFlag::empty(),
-            None,
-        )?);
-
-        let addr = socket::UnixAddr::new(addr)?;
-        socket::connect(socket.as_raw_fd(), &addr)?;
+        let socket = UnixStream::connect(addr)?;
         let mut dbus = Self {
-            socket: socket.as_raw_fd(),
+            socket: RefCell::new(socket),
             msg_ctr: AtomicU32::new(0),
             id: None,
             system,
@@ -164,18 +159,26 @@ impl DbusConnection {
     /// Authenticates with dbus using given uid via external strategy
     /// Must be called on any connection before doing any other communication
     fn authenticate(&mut self, uid: u32) -> Result<()> {
-        let mut buf = [0; 64];
+        let mut buf = [0u8; 64];
 
-        // dbus connection always start with a 0 byte sent as first thing
-        socket::send(self.socket, &[0], socket::MsgFlags::empty())?;
+        {
+            let mut sock = self.socket.borrow_mut();
 
-        let msg = format!("AUTH EXTERNAL {}\r\n", uid_to_hex_str(uid));
+            // dbus connection always start with a 0 byte sent as first thing
+            sock.write_all(&[0])?;
 
-        // then we send our auth with uid
-        socket::send(self.socket, msg.as_bytes(), socket::MsgFlags::empty())?;
+            let msg = format!("AUTH EXTERNAL {}\r\n", uid_to_hex_str(uid));
 
-        // we get the reply and check if all went well or not
-        socket::recv(self.socket, &mut buf, socket::MsgFlags::empty())?;
+            // then we send our auth with uid
+            sock.write_all(msg.as_bytes())?;
+
+            // we get the reply and check if all went well or not.
+            // Mirror the old `socket::recv(... &mut buf ...)` behavior: a
+            // single read into the 64-byte buffer. Partial reads are fine
+            // because the filter below strips the trailing zero bytes and
+            // the OK/ERROR prefix is the only thing checked.
+            let _ = sock.read(&mut buf)?;
+        }
 
         let reply: Vec<u8> = buf.iter().filter(|v| **v != 0).copied().collect();
 
@@ -194,11 +197,7 @@ impl DbusConnection {
         // we must send the BEGIN before starting any actual communication
         // we can also send AGREE_UNIX_FD before this if we need to deal with sending/receiving
         // fds over the connection, but because youki doesn't need it, we can skip that
-        socket::send(
-            self.socket,
-            "BEGIN\r\n".as_bytes(),
-            socket::MsgFlags::empty(),
-        )?;
+        self.socket.borrow_mut().write_all(b"BEGIN\r\n")?;
 
         // First thing any dbus client must do after authentication
         // is to do a hello method call, in order to get a name allocated
@@ -243,26 +242,24 @@ impl DbusConnection {
 
     /// Helper function to get complete message in chunks
     /// over the socket. This will loop and collect all of the message
-    /// chunks into a single vector
+    /// chunks into a single vector.
+    ///
+    /// Termination: a `read()` that returns fewer than `REPLY_BUF_SIZE`
+    /// bytes is treated as end-of-message, matching the previous
+    /// `socket::recvmsg` loop. This is a "kernel-said-fewer-bytes-than-asked"
+    /// signal, not a dbus protocol marker.
+    ///
+    /// The previous `Err(Errno::EAGAIN) => continue` arm was dead in
+    /// practice (the socket is constructed with `SockFlag::empty()` and
+    /// has never been switched to non-blocking) and has no equivalent
+    /// here: a blocking `UnixStream::read` does not return `WouldBlock`.
     fn receive_complete_response(&self) -> Result<Vec<u8>> {
         let mut ret = Vec::with_capacity(512);
+        let mut sock = self.socket.borrow_mut();
         loop {
             let mut reply: [u8; REPLY_BUF_SIZE] = [0_u8; REPLY_BUF_SIZE];
-            let mut reply_buffer = [IoSliceMut::new(&mut reply[0..])];
 
-            let reply_res = socket::recvmsg::<()>(
-                self.socket,
-                &mut reply_buffer,
-                None,
-                socket::MsgFlags::empty(),
-            );
-
-            let reply_rcvd = match reply_res {
-                Ok(msg) => msg,
-                Err(Errno::EAGAIN) => continue,
-                Err(e) => return Err(e.into()),
-            };
-            let received_byte_count = reply_rcvd.bytes;
+            let received_byte_count = sock.read(&mut reply)?;
 
             ret.extend_from_slice(&reply[0..received_byte_count]);
 
@@ -296,13 +293,9 @@ impl DbusConnection {
         let message = Message::new(mtype, self.get_msg_id(), headers, body);
         let serialized = message.serialize();
 
-        socket::sendmsg::<()>(
-            self.socket,
-            &[IoSlice::new(&serialized)],
-            &[],
-            socket::MsgFlags::empty(),
-            None,
-        )?;
+        // Scope the mutable borrow so `receive_complete_response` below
+        // can re-borrow the same `RefCell<UnixStream>`.
+        self.socket.borrow_mut().write_all(&serialized)?;
 
         let mut ret = Vec::new();
 
@@ -599,5 +592,43 @@ mod tests {
             res,
             Err(SystemdClientError::DBus(DbusError::MethodCallErr(_)))
         ))
+    }
+
+    #[test]
+    #[cfg(feature = "systemd")]
+    fn test_dbus_connection_no_fd_leak() {
+        // Constructs N DbusConnections in a loop and asserts the process
+        // fd count is stable. Regression test for the socket-fd leak that
+        // existed when `DbusConnection.socket` was a `RawFd` wrapped in
+        // `ManuallyDrop` with no `Drop` impl, causing each `new()` to leak
+        // one unix-socket fd. With the `UnixStream`-backed field the OS
+        // fd is closed automatically when the `DbusConnection` is dropped.
+        use std::fs;
+
+        fn fd_count() -> usize {
+            fs::read_dir("/proc/self/fd")
+                .map(|d| d.count())
+                .unwrap_or(0)
+        }
+
+        let uid: u32 = getuid().into();
+        let dbus_pipe_path = format!("/run/user/{}/bus", uid);
+
+        // Warm up so the baseline is stable.
+        for _ in 0..4 {
+            let _ = DbusConnection::new(&dbus_pipe_path, uid, false);
+        }
+        let baseline = fd_count();
+
+        let n = 64;
+        for _ in 0..n {
+            let _ = DbusConnection::new(&dbus_pipe_path, uid, false);
+        }
+        let after = fd_count();
+
+        assert!(
+            after <= baseline + 2,
+            "DbusConnection leaked fds: baseline={baseline} after {n} constructions={after}"
+        );
     }
 }

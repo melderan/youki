@@ -54,6 +54,12 @@ impl From<nix::Error> for SystemdClientError {
     }
 }
 
+impl From<std::io::Error> for SystemdClientError {
+    fn from(err: std::io::Error) -> SystemdClientError {
+        DbusError::ConnectionError(err.to_string()).into()
+    }
+}
+
 /// adjusts the padding in buffer to given alignment
 /// by appending 0 to the buffer
 pub fn adjust_padding(buf: &mut Vec<u8>, align: usize) {
