@@ -4,6 +4,7 @@ use std::fmt::{Debug, Display};
 use std::fs::{self};
 use std::path::Component::RootDir;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use nix::NixPath;
@@ -14,7 +15,7 @@ use super::controller_type::{CONTROLLER_TYPES, ControllerType};
 use super::cpu::Cpu;
 use super::cpuset::CpuSet;
 use super::dbus_native::client::SystemdClient;
-use super::dbus_native::dbus::DbusConnection;
+use super::dbus_native::dbus::{self, DbusConnection};
 use super::dbus_native::utils::SystemdClientError;
 use super::memory::Memory;
 use super::pids::Pids;
@@ -46,8 +47,11 @@ pub struct Manager {
     container_name: String,
     /// Name of the systemd unit e.g. youki-569d5ce3afe1074769f67.scope
     unit_name: String,
-    /// Client for communicating with systemd
-    client: DbusConnection,
+    /// Client for communicating with systemd. This is a borrow into a
+    /// process-wide singleton owned by `dbus_native::dbus`. The `Mutex`
+    /// serializes calls so the dbus protocol's per-connection message
+    /// ordering is preserved across threads.
+    client: &'static Mutex<DbusConnection>,
     /// Cgroup manager for the created transient unit
     fs_manager: FsManager,
     /// Last control group which is managed by systemd, e.g. /user.slice/user-1000/user@1000.service
@@ -190,12 +194,20 @@ impl Manager {
         ensure_parent_unit(&mut destructured_path, use_system);
 
         let client = match use_system {
-            true => DbusConnection::new_system()?,
-            false => DbusConnection::new_session()?,
+            true => dbus::shared_system()?,
+            false => dbus::shared_session()?,
         };
 
-        let (cgroups_path, delegation_boundary) =
-            Self::construct_cgroups_path(&destructured_path, &client)?;
+        let (cgroups_path, delegation_boundary) = {
+            // Recover from poison: a previous panic inside a dbus call
+            // shouldn't kill systemd cgroup support for the rest of the
+            // process. The connection state we care about (msg_ctr) is
+            // atomic, and the worst case is one corrupted in-flight call.
+            let guard = client
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Self::construct_cgroups_path(&destructured_path, &*guard)?
+        };
         let full_path = root_path.join_safely(&cgroups_path)?;
         let fs_manager = FsManager::new(root_path.clone(), cgroups_path.clone())?;
 
@@ -380,6 +392,19 @@ impl Manager {
     pub fn any(self) -> AnyCgroupManager {
         AnyCgroupManager::Systemd(Box::new(self))
     }
+
+    /// Locks the shared dbus connection, recovering from poison.
+    ///
+    /// A panic in a previous holder of this Mutex does not represent
+    /// unrecoverable state on this connection — `msg_ctr` is atomic and the
+    /// dbus protocol per-call. We choose recovery over fatal so that one
+    /// panic doesn't permanently disable systemd cgroup support for the
+    /// rest of the process.
+    fn client_lock(&self) -> std::sync::MutexGuard<'static, DbusConnection> {
+        self.client
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 impl CgroupManager for Manager {
@@ -390,20 +415,22 @@ impl CgroupManager for Manager {
         if pid.as_raw() == -1 {
             return Ok(());
         }
-        if self.client.transient_unit_exists(&self.unit_name) {
-            tracing::debug!("Transient unit {:?} already exists", self.unit_name);
-            self.client
-                .add_process_to_unit(&self.unit_name, "", pid.as_raw() as u32)?;
-            return Ok(());
-        }
+        {
+            let client = self.client_lock();
+            if client.transient_unit_exists(&self.unit_name) {
+                tracing::debug!("Transient unit {:?} already exists", self.unit_name);
+                client.add_process_to_unit(&self.unit_name, "", pid.as_raw() as u32)?;
+                return Ok(());
+            }
 
-        tracing::debug!("Starting {:?}", self.unit_name);
-        self.client.start_transient_unit(
-            &self.container_name,
-            pid.as_raw() as u32,
-            &self.destructured_path.parent,
-            &self.unit_name,
-        )?;
+            tracing::debug!("Starting {:?}", self.unit_name);
+            client.start_transient_unit(
+                &self.container_name,
+                pid.as_raw() as u32,
+                &self.destructured_path.parent,
+                &self.unit_name,
+            )?;
+        }
 
         // There is a chance that the intermediate process ends before systemd gets the dbus message to add it to transit unit.
         self.wait_for_process_in_cgroup(pid)?;
@@ -413,7 +440,7 @@ impl CgroupManager for Manager {
 
     fn apply(&self, controller_opt: &ControllerOpt) -> Result<(), Self::Error> {
         let mut properties: HashMap<&str, Variant> = HashMap::new();
-        let systemd_version = self.client.systemd_version()?;
+        let systemd_version = self.client_lock().systemd_version()?;
 
         for controller in CONTROLLER_TYPES {
             match controller {
@@ -443,7 +470,7 @@ impl CgroupManager for Manager {
 
         if !properties.is_empty() {
             self.ensure_controllers_attached()?;
-            self.client
+            self.client_lock()
                 .set_unit_properties(&self.unit_name, &properties)?;
         }
 
@@ -452,8 +479,9 @@ impl CgroupManager for Manager {
 
     fn remove(&self) -> Result<(), Self::Error> {
         tracing::debug!("remove {}", self.unit_name);
-        if self.client.transient_unit_exists(&self.unit_name) {
-            self.client.stop_transient_unit(&self.unit_name)?;
+        let client = self.client_lock();
+        if client.transient_unit_exists(&self.unit_name) {
+            client.stop_transient_unit(&self.unit_name)?;
         }
 
         Ok(())

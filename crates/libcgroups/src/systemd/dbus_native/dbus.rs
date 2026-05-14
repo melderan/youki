@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::io::{IoSlice, IoSliceMut};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use nix::errno::Errno;
 use nix::sys::socket;
@@ -25,8 +26,8 @@ pub struct DbusConnection {
     /// Is the socket system level or session specific
     #[allow(dead_code)]
     system: bool,
-    /// socket fd
-    socket: i32,
+    /// owned socket fd; closed on Drop
+    socket: OwnedFd,
     /// name id assigned by dbus for the connection
     id: Option<String>,
     /// counter for messages
@@ -130,18 +131,17 @@ impl DbusConnection {
     /// Open a new dbus connection to given address
     /// authenticating as user with given uid
     pub fn new(addr: &str, uid: u32, system: bool) -> Result<Self> {
-        // Use ManuallyDrop to keep the socket open.
-        let socket = std::mem::ManuallyDrop::new(socket::socket(
+        let socket: OwnedFd = socket::socket(
             socket::AddressFamily::Unix,
             socket::SockType::Stream,
             socket::SockFlag::empty(),
             None,
-        )?);
+        )?;
 
         let addr = socket::UnixAddr::new(addr)?;
         socket::connect(socket.as_raw_fd(), &addr)?;
         let mut dbus = Self {
-            socket: socket.as_raw_fd(),
+            socket,
             msg_ctr: AtomicU32::new(0),
             id: None,
             system,
@@ -167,15 +167,19 @@ impl DbusConnection {
         let mut buf = [0; 64];
 
         // dbus connection always start with a 0 byte sent as first thing
-        socket::send(self.socket, &[0], socket::MsgFlags::empty())?;
+        socket::send(self.socket.as_raw_fd(), &[0], socket::MsgFlags::empty())?;
 
         let msg = format!("AUTH EXTERNAL {}\r\n", uid_to_hex_str(uid));
 
         // then we send our auth with uid
-        socket::send(self.socket, msg.as_bytes(), socket::MsgFlags::empty())?;
+        socket::send(
+            self.socket.as_raw_fd(),
+            msg.as_bytes(),
+            socket::MsgFlags::empty(),
+        )?;
 
         // we get the reply and check if all went well or not
-        socket::recv(self.socket, &mut buf, socket::MsgFlags::empty())?;
+        socket::recv(self.socket.as_raw_fd(), &mut buf, socket::MsgFlags::empty())?;
 
         let reply: Vec<u8> = buf.iter().filter(|v| **v != 0).copied().collect();
 
@@ -195,7 +199,7 @@ impl DbusConnection {
         // we can also send AGREE_UNIX_FD before this if we need to deal with sending/receiving
         // fds over the connection, but because youki doesn't need it, we can skip that
         socket::send(
-            self.socket,
+            self.socket.as_raw_fd(),
             "BEGIN\r\n".as_bytes(),
             socket::MsgFlags::empty(),
         )?;
@@ -251,7 +255,7 @@ impl DbusConnection {
             let mut reply_buffer = [IoSliceMut::new(&mut reply[0..])];
 
             let reply_res = socket::recvmsg::<()>(
-                self.socket,
+                self.socket.as_raw_fd(),
                 &mut reply_buffer,
                 None,
                 socket::MsgFlags::empty(),
@@ -297,7 +301,7 @@ impl DbusConnection {
         let serialized = message.serialize();
 
         socket::sendmsg::<()>(
-            self.socket,
+            self.socket.as_raw_fd(),
             &[IoSlice::new(&serialized)],
             &[],
             socket::MsgFlags::empty(),
@@ -362,6 +366,58 @@ impl DbusConnection {
 
     fn create_proxy(&self) -> Proxy<'_> {
         self.proxy("org.freedesktop.systemd1", "/org/freedesktop/systemd1")
+    }
+}
+
+/// Process-wide cached system-bus connection.
+///
+/// Constructed lazily on first call to [`shared_system`]. We cache the system
+/// bus because long-running consumers (containerd shims, runwasi) historically
+/// called `DbusConnection::new_system()` on every cgroup operation and hit
+/// dbus's `max_connections_per_user` limit (default 256). One connection per
+/// process is what the dbus client documentation already assumes (see the
+/// note on `DbusConnection`: "meant for a single-threaded use").
+///
+/// The `Mutex` serializes calls so that the in-flight message buffer doesn't
+/// get interleaved across threads. This trades parallel-cgroup-ops throughput
+/// for protocol correctness; cgroup operations are not on a hot path.
+static SYSTEM_BUS: OnceLock<Mutex<DbusConnection>> = OnceLock::new();
+static SESSION_BUS: OnceLock<Mutex<DbusConnection>> = OnceLock::new();
+
+/// Returns the process-wide system-bus connection, constructing it on first
+/// call. Subsequent calls return the same connection. If construction fails,
+/// the [`OnceLock`] is left uninitialized so a later caller can retry (the
+/// failure may be transient — dbus daemon not yet ready, etc.).
+///
+/// The returned `Mutex` must be locked before issuing any dbus call. Holding
+/// the guard across `await` points is not supported: this is a `std::sync::Mutex`
+/// and callers from async contexts must use `spawn_blocking` or equivalent.
+pub fn shared_system() -> Result<&'static Mutex<DbusConnection>> {
+    shared_bus(&SYSTEM_BUS, DbusConnection::new_system)
+}
+
+/// Returns the process-wide session-bus connection, constructing it on first
+/// call. Same semantics as [`shared_system`] but for the per-user session bus
+/// (used by rootless cgroup management).
+pub fn shared_session() -> Result<&'static Mutex<DbusConnection>> {
+    shared_bus(&SESSION_BUS, DbusConnection::new_session)
+}
+
+fn shared_bus(
+    cell: &'static OnceLock<Mutex<DbusConnection>>,
+    ctor: fn() -> Result<DbusConnection>,
+) -> Result<&'static Mutex<DbusConnection>> {
+    // Fast path: already initialized.
+    if let Some(bus) = cell.get() {
+        return Ok(bus);
+    }
+    // Slow path: construct outside the OnceLock. If we lose the race, our
+    // connection is dropped here (OwnedFd closes its fd), keeping the leak
+    // story sound under contention.
+    let conn = ctor()?;
+    match cell.set(Mutex::new(conn)) {
+        Ok(()) => Ok(cell.get().expect("just set")),
+        Err(_lost_race) => Ok(cell.get().expect("set by winning thread")),
     }
 }
 
@@ -560,6 +616,51 @@ mod tests {
         assert!(matches!(t, Variant::String(_)));
 
         Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "systemd")]
+    fn test_dbus_connection_no_fd_leak() {
+        // Constructs N DbusConnections in a loop and asserts the process
+        // fd count is stable. Regression test for the socket-fd leak that
+        // existed when `DbusConnection.socket` was a `RawFd` wrapped in
+        // `ManuallyDrop` with no `Drop` impl, causing each `new()` to leak
+        // one unix-socket fd.
+        //
+        // With the singleton in this fix shape, callers should be using
+        // `shared_system()` and constructing only one connection per process.
+        // The fix-a-style direct `new()` path remains as an uncached
+        // constructor (used by tests and any caller that wants isolation),
+        // and the OwnedFd change ensures even those direct callers don't
+        // leak. So the leak test is still meaningful: it pins the OwnedFd
+        // invariant for the uncached path.
+        use std::fs;
+
+        fn fd_count() -> usize {
+            fs::read_dir("/proc/self/fd")
+                .map(|d| d.count())
+                .unwrap_or(0)
+        }
+
+        let uid: u32 = getuid().into();
+        let dbus_pipe_path = format!("/run/user/{}/bus", uid);
+
+        // Warm up so the baseline is stable.
+        for _ in 0..4 {
+            let _ = DbusConnection::new(&dbus_pipe_path, uid, false);
+        }
+        let baseline = fd_count();
+
+        let n = 64;
+        for _ in 0..n {
+            let _ = DbusConnection::new(&dbus_pipe_path, uid, false);
+        }
+        let after = fd_count();
+
+        assert!(
+            after <= baseline + 2,
+            "DbusConnection leaked fds: baseline={baseline} after {n} constructions={after}"
+        );
     }
 
     #[test]
