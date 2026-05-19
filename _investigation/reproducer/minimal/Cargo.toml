@@ -1,0 +1,9 @@
+[package]
+name = "repro-minimal"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "repro-minimal"
+path = "src/main.rs"

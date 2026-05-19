@@ -1,0 +1,12 @@
+[package]
+name = "repro-libcgroups"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "repro-libcgroups"
+path = "src/main.rs"
+
+[dependencies]
+libcgroups = { version = "=0.5.4", features = ["systemd"] }
